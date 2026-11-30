@@ -16,6 +16,60 @@ data class Point2D(
 }
 
 @Serializable
+data class Point3D(
+    val x: Double,
+    val y: Double,
+    val z: Double
+) {
+    fun distanceTo(other: Point3D): Double {
+        val dx = x - other.x
+        val dy = y - other.y
+        val dz = z - other.z
+        return kotlin.math.sqrt(dx * dx + dy * dy + dz * dz)
+    }
+}
+
+/**
+ * Pairwise center-to-center distances (mm) estimated purely from camera intrinsics,
+ * known physical tag edge length (e.g. 40 mm), and solvePnP on the 4 detected tags.
+ */
+data class VisualQuadDistanceEstimate(
+    val tagIds: List<Int>,
+    val distances: QuadDistanceConfig
+)
+
+/**
+ * Single edge/diagonal comparison between user-entered distance and visual PnP estimate.
+ */
+data class QuadDistanceCheckItem(
+    val key: String,
+    val label: String,
+    val inputMm: Double,
+    val visualMm: Double,
+    val diffMm: Double,
+    val relativeError: Double,
+    val exceedsThreshold: Boolean
+)
+
+/**
+ * Aggregate validation result comparing all 5 or 6 user-entered quad distances against
+ * visual PnP estimates.
+ */
+data class QuadDistanceValidationResult(
+    val items: List<QuadDistanceCheckItem>,
+    val threshold: Double
+) {
+    val mismatchedItems: List<QuadDistanceCheckItem>
+        get() = items.filter { it.exceedsThreshold }
+    val hasWarning: Boolean
+        get() = mismatchedItems.isNotEmpty()
+    val maxRelativeError: Double
+        get() = items.maxOfOrNull { it.relativeError } ?: 0.0
+
+    fun findByKey(key: String): QuadDistanceCheckItem? = items.firstOrNull { it.key == key }
+}
+
+@Serializable
 data class TagWorldConfig(
     val tagId: Int,
     val centerXMm: Double,

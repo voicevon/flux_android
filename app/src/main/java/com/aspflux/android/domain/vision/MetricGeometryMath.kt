@@ -4,8 +4,12 @@ import com.aspflux.android.domain.model.DetectedTag
 import com.aspflux.android.domain.model.DiameterMeasureMode
 import com.aspflux.android.domain.model.LockedExtrinsics
 import com.aspflux.android.domain.model.Point2D
+import com.aspflux.android.domain.model.Point3D
+import com.aspflux.android.domain.model.QuadDistanceCheckItem
 import com.aspflux.android.domain.model.QuadDistanceConfig
+import com.aspflux.android.domain.model.QuadDistanceValidationResult
 import com.aspflux.android.domain.model.TagWorldConfig
+import com.aspflux.android.domain.model.VisualQuadDistanceEstimate
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -147,6 +151,207 @@ class Homography2D(val m: DoubleArray) {
 }
 
 object MetricGeometryMath {
+
+    /** Default relative error threshold (5%) for flagging input vs. visual PnP distance mismatch. */
+    const val DEFAULT_DISTANCE_MISMATCH_THRESHOLD = 0.05
+
+    /**
+     * Given 4 tag 3D centers (in camera coordinates, mm) ordered clockwise [P0, P1, P2, P3]
+     * and optional per-tag unit surface normals from solvePnP, projects the 4 camera rays onto
+     * a common best-fit plane to suppress individual-tag Z-depth jitter and returns the 6
+     * pairwise center-to-center distances (mm).
+     */
+    fun computePlanarQuadDistancesFrom3DCenters(
+        centers3D: List<Point3D>,
+        normals3D: List<Point3D> = emptyList()
+    ): QuadDistanceConfig? {
+        if (centers3D.size != 4) return null
+        if (centers3D.any { !it.x.isFinite() || !it.y.isFinite() || !it.z.isFinite() || it.z <= 1e-3 }) {
+            return null
+        }
+
+        val cx = centers3D.map { it.x }.average()
+        val cy = centers3D.map { it.y }.average()
+        val cz = centers3D.map { it.z }.average()
+        val centroid = Point3D(cx, cy, cz)
+
+        // Determine a consistent unit plane normal facing toward the camera (dot(n, centroid) < 0)
+        var nx = 0.0
+        var ny = 0.0
+        var nz = 0.0
+        if (normals3D.size == 4) {
+            for (i in 0 until 4) {
+                val n = normals3D[i]
+                val len = sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+                if (!len.isFinite() || len < 1e-6) continue
+                var ux = n.x / len
+                var uy = n.y / len
+                var uz = n.z / len
+                // Flip normal so it points toward camera origin (dot(n, center) < 0)
+                val dotWithCenter = ux * centers3D[i].x + uy * centers3D[i].y + uz * centers3D[i].z
+                if (dotWithCenter > 0.0) {
+                    ux = -ux; uy = -uy; uz = -uz
+                }
+                nx += ux; ny += uy; nz += uz
+            }
+        }
+
+        var nLen = sqrt(nx * nx + ny * ny + nz * nz)
+        if (nLen < 1e-6) {
+            // Fallback: cross product of the two diagonals (P2 - P0) x (P3 - P1)
+            val v1x = centers3D[2].x - centers3D[0].x
+            val v1y = centers3D[2].y - centers3D[0].y
+            val v1z = centers3D[2].z - centers3D[0].z
+            val v2x = centers3D[3].x - centers3D[1].x
+            val v2y = centers3D[3].y - centers3D[1].y
+            val v2z = centers3D[3].z - centers3D[1].z
+            nx = v1y * v2z - v1z * v2y
+            ny = v1z * v2x - v1x * v2z
+            nz = v1x * v2y - v1y * v2x
+            nLen = sqrt(nx * nx + ny * ny + nz * nz)
+        }
+
+        val planarPts = if (nLen >= 1e-6) {
+            nx /= nLen; ny /= nLen; nz /= nLen
+            val planeD = nx * centroid.x + ny * centroid.y + nz * centroid.z
+            centers3D.map { pt ->
+                val denom = nx * pt.x + ny * pt.y + nz * pt.z
+                if (abs(denom) > 1e-6) {
+                    val lambda = planeD / denom
+                    if (lambda.isFinite() && lambda in 0.5..2.0) {
+                        Point3D(pt.x * lambda, pt.y * lambda, pt.z * lambda)
+                    } else {
+                        pt
+                    }
+                } else {
+                    pt
+                }
+            }
+        } else {
+            centers3D
+        }
+
+        val s01 = planarPts[0].distanceTo(planarPts[1])
+        val s12 = planarPts[1].distanceTo(planarPts[2])
+        val s23 = planarPts[2].distanceTo(planarPts[3])
+        val s30 = planarPts[3].distanceTo(planarPts[0])
+        val d02 = planarPts[0].distanceTo(planarPts[2])
+        val d13 = planarPts[1].distanceTo(planarPts[3])
+
+        val all = doubleArrayOf(s01, s12, s23, s30, d02, d13)
+        if (all.any { !it.isFinite() || it <= 1e-3 }) return null
+
+        return QuadDistanceConfig(
+            side01Mm = s01,
+            side12Mm = s12,
+            side23Mm = s23,
+            side30Mm = s30,
+            diag02Mm = d02,
+            diag13Mm = d13
+        )
+    }
+
+    /**
+     * Computes the 6 pairwise center-to-center distances (mm) from 4 ordered [TagWorldConfig]s.
+     */
+    fun quadDistancesFromReferenceTags(referenceTags: List<TagWorldConfig>): QuadDistanceConfig? {
+        if (referenceTags.size < 4) return null
+        val pts = referenceTags.take(4).map { Point2D(it.centerXMm, it.centerYMm) }
+        val s01 = pts[0].distanceTo(pts[1])
+        val s12 = pts[1].distanceTo(pts[2])
+        val s23 = pts[2].distanceTo(pts[3])
+        val s30 = pts[3].distanceTo(pts[0])
+        val d02 = pts[0].distanceTo(pts[2])
+        val d13 = pts[1].distanceTo(pts[3])
+        val all = doubleArrayOf(s01, s12, s23, s30, d02, d13)
+        if (all.any { !it.isFinite() || it <= 1e-3 }) return null
+        return QuadDistanceConfig(
+            side01Mm = s01,
+            side12Mm = s12,
+            side23Mm = s23,
+            side30Mm = s30,
+            diag02Mm = d02,
+            diag13Mm = d13
+        )
+    }
+
+    /**
+     * Compares user-entered 5 or 6 center-to-center distances against visual PnP estimates.
+     * Any edge/diagonal whose relative error |input - visual| / visual exceeds [threshold]
+     * (default 5%) is flagged.
+     */
+    fun validateQuadDistancesAgainstVisual(
+        input: QuadDistanceConfig,
+        visual: VisualQuadDistanceEstimate,
+        threshold: Double = DEFAULT_DISTANCE_MISMATCH_THRESHOLD
+    ): QuadDistanceValidationResult {
+        val id0 = visual.tagIds.getOrNull(0) ?: 0
+        val id1 = visual.tagIds.getOrNull(1) ?: 1
+        val id2 = visual.tagIds.getOrNull(2) ?: 2
+        val id3 = visual.tagIds.getOrNull(3) ?: 3
+        val vd = visual.distances
+
+        fun makeItem(key: String, label: String, inputVal: Double, visualVal: Double): QuadDistanceCheckItem {
+            val diff = inputVal - visualVal
+            val rel = abs(diff) / visualVal.coerceAtLeast(1e-6)
+            return QuadDistanceCheckItem(
+                key = key,
+                label = label,
+                inputMm = inputVal,
+                visualMm = visualVal,
+                diffMm = diff,
+                relativeError = rel,
+                exceedsThreshold = rel > threshold
+            )
+        }
+
+        val items = mutableListOf(
+            makeItem("side01", "上边 $id0↔$id1", input.side01Mm, vd.side01Mm),
+            makeItem("side12", "右边 $id1↔$id2", input.side12Mm, vd.side12Mm),
+            makeItem("side23", "下边 $id2↔$id3", input.side23Mm, vd.side23Mm),
+            makeItem("side30", "左边 $id3↔$id0", input.side30Mm, vd.side30Mm),
+            makeItem("diag02", "对角 $id0↔$id2", input.diag02Mm, vd.diag02Mm)
+        )
+        val inputDiag13 = input.diag13Mm
+        val visualDiag13 = vd.diag13Mm
+        if (inputDiag13 != null && visualDiag13 != null) {
+            items.add(makeItem("diag13", "对角 $id1↔$id3", inputDiag13, visualDiag13))
+        }
+        return QuadDistanceValidationResult(items = items, threshold = threshold)
+    }
+
+    /**
+     * Exponentially smooths two [VisualQuadDistanceEstimate]s when tag IDs match,
+     * reducing frame-to-frame PnP jitter in the live preview UI.
+     */
+    fun smoothVisualDistances(
+        previous: VisualQuadDistanceEstimate?,
+        current: VisualQuadDistanceEstimate?,
+        alpha: Double = 0.35
+    ): VisualQuadDistanceEstimate? {
+        if (current == null) return null
+        if (previous == null || previous.tagIds != current.tagIds) return current
+        val a = alpha.coerceIn(0.05, 1.0)
+        fun blend(prev: Double, curr: Double) = prev * (1.0 - a) + curr * a
+        val p = previous.distances
+        val c = current.distances
+        val d13 = if (p.diag13Mm != null && c.diag13Mm != null) {
+            blend(p.diag13Mm, c.diag13Mm)
+        } else {
+            c.diag13Mm
+        }
+        return VisualQuadDistanceEstimate(
+            tagIds = current.tagIds,
+            distances = QuadDistanceConfig(
+                side01Mm = blend(p.side01Mm, c.side01Mm),
+                side12Mm = blend(p.side12Mm, c.side12Mm),
+                side23Mm = blend(p.side23Mm, c.side23Mm),
+                side30Mm = blend(p.side30Mm, c.side30Mm),
+                diag02Mm = blend(p.diag02Mm, c.diag02Mm),
+                diag13Mm = d13
+            )
+        )
+    }
 
     fun computeReprojectionErrorMm(
         pixelPoints: List<Point2D>,

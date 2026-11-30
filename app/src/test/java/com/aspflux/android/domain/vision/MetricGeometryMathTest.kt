@@ -3,8 +3,10 @@ package com.aspflux.android.domain.vision
 import com.aspflux.android.domain.model.DetectedTag
 import com.aspflux.android.domain.model.DiameterMeasureMode
 import com.aspflux.android.domain.model.Point2D
+import com.aspflux.android.domain.model.Point3D
 import com.aspflux.android.domain.model.QuadDistanceConfig
 import com.aspflux.android.domain.model.TagWorldConfig
+import com.aspflux.android.domain.model.VisualQuadDistanceEstimate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -235,5 +237,114 @@ class MetricGeometryMathTest {
         assertTrue(locked.isCompatibleWith(1920, 1080, true))
         assertFalse(locked.isCompatibleWith(1280, 720, true))
         assertFalse(locked.isCompatibleWith(1920, 1080, false))
+    }
+
+    @Test
+    fun `planar 3D center distance estimation recovers tilted quad and suppresses ray Z-jitter`() {
+        // Construct a 200x150 mm planar quad tilted by 25 deg around X and placed at Z = 600 mm
+        val tiltRad = Math.toRadians(25.0)
+        val ct = cos(tiltRad)
+        val st = sin(tiltRad)
+        val localPts = listOf(
+            Point2D(-100.0, -75.0),
+            Point2D(100.0, -75.0),
+            Point2D(100.0, 75.0),
+            Point2D(-100.0, 75.0)
+        )
+        val centers3D = localPts.map { p ->
+            Point3D(
+                x = p.x,
+                y = p.y * ct,
+                z = 600.0 + p.y * st
+            )
+        }
+        // Surface normal of the tilted plane (pointing toward camera)
+        val planeNormal = Point3D(0.0, st, -ct)
+        val normals = List(4) { planeNormal }
+
+        val exact = MetricGeometryMath.computePlanarQuadDistancesFrom3DCenters(centers3D, normals)
+        assertNotNull(exact)
+        assertEquals(200.0, exact!!.side01Mm, 1e-4)
+        assertEquals(150.0, exact.side12Mm, 1e-4)
+        assertEquals(200.0, exact.side23Mm, 1e-4)
+        assertEquals(150.0, exact.side30Mm, 1e-4)
+        assertEquals(250.0, exact.diag02Mm, 1e-4)
+        assertEquals(250.0, exact.diag13Mm!!, 1e-4)
+
+        // Inject opposite ray-depth jitter (+1.5%, -1.5%, +1.0%, -1.0%) simulating noisy single-tag PnP
+        val scales = listOf(1.015, 0.985, 1.010, 0.990)
+        val jitteredCenters = centers3D.mapIndexed { idx, c ->
+            val s = scales[idx]
+            Point3D(c.x * s, c.y * s, c.z * s)
+        }
+        val denoised = MetricGeometryMath.computePlanarQuadDistancesFrom3DCenters(jitteredCenters, normals)
+        assertNotNull(denoised)
+        // Ray-plane projection removes relative depth jitter so all edges remain within < 1 mm
+        assertEquals(200.0, denoised!!.side01Mm, 1.0)
+        assertEquals(150.0, denoised.side12Mm, 1.0)
+        assertEquals(200.0, denoised.side23Mm, 1.0)
+        assertEquals(150.0, denoised.side30Mm, 1.0)
+        assertEquals(250.0, denoised.diag02Mm, 1.0)
+        assertEquals(250.0, denoised.diag13Mm!!, 1.0)
+    }
+
+    @Test
+    fun `visual distance validation flags edges exceeding 5 percent threshold and smooths estimates`() {
+        val visual = VisualQuadDistanceEstimate(
+            tagIds = listOf(10, 11, 12, 13),
+            distances = QuadDistanceConfig(
+                side01Mm = 200.0,
+                side12Mm = 150.0,
+                side23Mm = 200.0,
+                side30Mm = 150.0,
+                diag02Mm = 250.0,
+                diag13Mm = 250.0
+            )
+        )
+
+        // All within 2% -> no warning
+        val goodInput = QuadDistanceConfig(203.0, 148.0, 198.0, 152.0, 253.0, 247.0)
+        val goodRes = MetricGeometryMath.validateQuadDistancesAgainstVisual(goodInput, visual)
+        assertFalse(goodRes.hasWarning)
+        assertEquals(6, goodRes.items.size)
+        assertTrue(goodRes.maxRelativeError < 0.02)
+
+        // side01 off by +8% (216 vs 200) and diag13 off by -6% (235 vs 250) -> flags exactly those 2
+        val badInput = QuadDistanceConfig(216.0, 150.0, 200.0, 150.0, 250.0, 235.0)
+        val badRes = MetricGeometryMath.validateQuadDistancesAgainstVisual(badInput, visual)
+        assertTrue(badRes.hasWarning)
+        assertEquals(listOf("side01", "diag13"), badRes.mismatchedItems.map { it.key })
+        assertEquals("上边 10↔11", badRes.findByKey("side01")!!.label)
+        assertEquals(0.08, badRes.findByKey("side01")!!.relativeError, 1e-6)
+        assertEquals(0.06, badRes.findByKey("diag13")!!.relativeError, 1e-6)
+
+        // 5-distance input (diag13 omitted) -> validates 5 items
+        val fiveRes = MetricGeometryMath.validateQuadDistancesAgainstVisual(
+            badInput.copy(diag13Mm = null),
+            visual
+        )
+        assertEquals(5, fiveRes.items.size)
+        assertEquals(listOf("side01"), fiveRes.mismatchedItems.map { it.key })
+
+        // Reference tag pairwise helper
+        val refs = listOf(
+            TagWorldConfig(10, 0.0, 0.0),
+            TagWorldConfig(11, 200.0, 0.0),
+            TagWorldConfig(12, 200.0, 150.0),
+            TagWorldConfig(13, 0.0, 150.0)
+        )
+        val fromRefs = MetricGeometryMath.quadDistancesFromReferenceTags(refs)
+        assertNotNull(fromRefs)
+        assertEquals(200.0, fromRefs!!.side01Mm, 1e-6)
+        assertEquals(250.0, fromRefs.diag02Mm, 1e-6)
+
+        // Smoothing blends matching tagIds and resets on tagId change
+        val nextVisual = visual.copy(distances = visual.distances.copy(side01Mm = 210.0))
+        val blended = MetricGeometryMath.smoothVisualDistances(visual, nextVisual, alpha = 0.5)
+        assertEquals(205.0, blended!!.distances.side01Mm, 1e-6)
+
+        val diffIds = nextVisual.copy(tagIds = listOf(1, 2, 3, 4))
+        val reset = MetricGeometryMath.smoothVisualDistances(visual, diffIds, alpha = 0.5)
+        assertEquals(210.0, reset!!.distances.side01Mm, 1e-6)
     }
 }

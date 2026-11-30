@@ -12,7 +12,7 @@ import kotlinx.serialization.json.Json
 data class AlgorithmConfig(
     // --- 4-AprilTag Calibration ---
     val tagFamily: AprilTagFamily = AprilTagFamily.APRILTAG_16h5,
-    val tagSizeMm: Double = 40.0,
+    val tagSizeMm: Double = 30.0,
     /**
      * Physical coordinates (mm) of the 4 reference AprilTag centers.
      * They do NOT need to be at the outer corners of the frame; spears may protrude

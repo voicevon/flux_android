@@ -42,13 +42,21 @@ class AsparagusVisionPipeline(
         }
 
         val calibOut = calibrator.calibrate(bgr, config, allowLockedFallback = false)
+        val visualDistances = calibrator.estimateVisualQuadDistances(
+            detectedTags = calibOut.detectedTags,
+            referenceTags = config.referenceTags,
+            imageWidth = bgr.cols(),
+            imageHeight = bgr.rows(),
+            config = config
+        )
         bgr.release()
 
         return ExtrinsicsPreviewResult(
             imageWidth = sourceBitmap.width,
             imageHeight = sourceBitmap.height,
             calibration = calibOut.summary,
-            detectedTags = calibOut.detectedTags
+            detectedTags = calibOut.detectedTags,
+            visualDistances = visualDistances
         )
     }
 

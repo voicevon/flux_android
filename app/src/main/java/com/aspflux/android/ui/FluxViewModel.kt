@@ -193,6 +193,8 @@ class FluxViewModel(application: Application) : AndroidViewModel(application) {
     private var extrinsicsLockImgH = 0
 
     private val isProcessingExtrinsicsPreview = AtomicBoolean(false)
+    @Volatile
+    private var lastVisualDistanceTagSizeMm: Double = Double.NaN
 
     // --- Developer Workbench State ---
     private val _devImageUris = MutableStateFlow<List<Uri>>(emptyList())
@@ -489,7 +491,18 @@ class FluxViewModel(application: Application) : AndroidViewModel(application) {
         val currentConfig = config.value
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val res = pipeline.detectAprilTagsOnly(bitmap, currentConfig)
+                val rawRes = pipeline.detectAprilTagsOnly(bitmap, currentConfig)
+                val prevVisual = if (lastVisualDistanceTagSizeMm == currentConfig.tagSizeMm) {
+                    _extrinsicsPreviewResult.value?.visualDistances
+                } else {
+                    null
+                }
+                lastVisualDistanceTagSizeMm = currentConfig.tagSizeMm
+                val smoothedVisual = MetricGeometryMath.smoothVisualDistances(
+                    previous = prevVisual,
+                    current = rawRes.visualDistances
+                )
+                val res = rawRes.copy(visualDistances = smoothedVisual)
                 _extrinsicsPreviewResult.value = res
                 handleExtrinsicsLockSample(res, currentConfig)
             } catch (_: Throwable) {
@@ -501,6 +514,10 @@ class FluxViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startLockExtrinsics(targetFrames: Int = 10) {
+        if (config.value.cameraIntrinsics == null) {
+            _toastMessage.value = "请先完成相机内参标定，再锁定外参"
+            return
+        }
         synchronized(extrinsicsLockBufferLock) {
             extrinsicsLockBuffer.clear()
             extrinsicsLockImgW = 0
@@ -621,6 +638,14 @@ class FluxViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun applyQuadDistancesAndSave(distances: QuadDistanceConfig) {
+        if (config.value.cameraIntrinsics == null) {
+            _toastMessage.value = "请先完成相机内参标定，再保存外参中心距"
+            return
+        }
+        if (_extrinsicsPreviewResult.value?.visualDistances == null) {
+            _toastMessage.value = "请将 4 个已绑定的 AprilTag 同时置于画面内以完成视觉校验"
+            return
+        }
         val solved = MetricGeometryMath.solveQuadFromDistances(distances)
         if (solved == null) {
             _toastMessage.value = "输入的边长与对角线无法构成平面四边形，请检查尺子读数"

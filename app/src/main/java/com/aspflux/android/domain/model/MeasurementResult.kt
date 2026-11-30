@@ -51,7 +51,8 @@ data class ExtrinsicsPreviewResult(
     val imageWidth: Int,
     val imageHeight: Int,
     val calibration: CalibrationSummary,
-    val detectedTags: List<DetectedTag>
+    val detectedTags: List<DetectedTag>,
+    val visualDistances: VisualQuadDistanceEstimate? = null
 )
 
 @Serializable
